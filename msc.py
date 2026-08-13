@@ -575,7 +575,12 @@ CACHE_MAX_AGE = 86400  # 하루에 한 번만 물어본다
 
 
 def open_raw(timeout: int):
-    """깃허브 raw 서버는 최대 5분쯤 예전 내용을 물고 있다. 캐시 무시를 요청한다."""
+    """깃허브 raw 파일을 연다.
+
+    raw 서버는 응답에 max-age=300 을 달아 최대 5분간 예전 내용을 돌려준다.
+    익명 요청에는 캐시 무시 헤더도 질의 문자열도 안 먹혀서, 방금 올린 버전은
+    5분쯤 뒤에야 보인다. 아래 헤더는 중간 프록시용이고 raw 서버는 무시한다.
+    """
     request = urllib.request.Request(
         RAW_URL,
         headers={
