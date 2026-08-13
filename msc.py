@@ -23,7 +23,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 RAW_URL = "https://raw.githubusercontent.com/seeminglyjs/msc/main/msc.py"
 REPO_URL = "https://github.com/seeminglyjs/msc"
 
@@ -50,6 +50,11 @@ BLUE = f"{ESC}[38;5;75m"
 CYAN = f"{ESC}[38;5;80m"
 GRAY = f"{ESC}[38;5;244m"
 HEADER_BG = f"{ESC}[48;5;238m{ESC}[38;5;255m"
+SELECT_BG = f"{ESC}[48;5;24m"
+DANGER_BG = f"{ESC}[48;5;88m{ESC}[38;5;255m"
+
+# 종료를 막을 프로세스. 죽이면 기기가 멈추거나 강제 재시동된다
+PROTECTED_NAMES = {"kernel_task", "launchd", "WindowServer", "loginwindow"}
 
 BLOCKS = "▏▎▍▌▋▊▉█"
 
@@ -298,6 +303,13 @@ class Monitor:
         self.load = (0.0, 0.0, 0.0)
         self.interval_changed_at = 0.0  # 주기를 바꾼 직후 잠깐 강조하려고 기록
         self.latest_version = ""  # 새 버전 확인 결과. 별도 흐름에서 채운다
+        # 프로세스 고르기와 종료 관련
+        self.selected_pid = None  # 줄 번호가 아니라 PID 로 기억한다. 순위가 바뀌어도 따라가게
+        self.scroll = 0
+        self.visible_rows = 1
+        self.pending_kill = None  # 종료 확인을 기다리는 (PID, 이름)
+        self.status = ("", "", 0.0)  # (문구, 색, 띄운 시각)
+        self.needs_refresh = False
 
     def start_version_check(self):
         """새 버전 확인을 뒷전으로 돌린다. 화면이 뜨는 걸 막지 않게 하려는 것."""
@@ -351,10 +363,65 @@ class Monitor:
         self.prev = procs
         self.prev_t = now
 
-    def sorted_rows(self, limit: int):
+    def sorted_rows(self):
         idx = 1 if self.sort_key == "cpu" else 2
-        rows = sorted(self.rows, key=lambda r: r[idx], reverse=True)
-        return rows[:limit]
+        return sorted(self.rows, key=lambda r: r[idx], reverse=True)
+
+    def set_status(self, text: str, color: str = GRAY):
+        self.status = (text, color, time.monotonic())
+
+    def move_selection(self, step: int):
+        rows = self.sorted_rows()
+        if not rows:
+            return
+        pids = [r[0] for r in rows]
+        if self.selected_pid in pids:
+            index = pids.index(self.selected_pid) + step
+        else:
+            index = 0 if step >= 0 else len(pids) - 1
+        index = max(0, min(len(pids) - 1, index))
+        self.selected_pid = pids[index]
+
+        # 고른 줄이 화면 밖으로 나가면 따라 굴린다
+        if index < self.scroll:
+            self.scroll = index
+        elif index >= self.scroll + self.visible_rows:
+            self.scroll = index - self.visible_rows + 1
+
+    def request_kill(self):
+        """확인 단계로 넘긴다. 여기서 막을 건 미리 막는다."""
+        rows = self.sorted_rows()
+        target = next((r for r in rows if r[0] == self.selected_pid), None)
+        if target is None:
+            self.set_status("먼저 ↑ ↓ 로 프로세스를 고르라", YELLOW)
+            return
+        pid, _, _, name = target
+        if pid <= 1 or name in PROTECTED_NAMES:
+            self.set_status(f"{name} 은 시스템이 돌아가는 데 필요하다. 종료 못 한다", RED)
+            return
+        if pid == os.getpid():
+            self.set_status("msc 자신이다. 끄려면 q 를 눌러라", YELLOW)
+            return
+        self.pending_kill = (pid, name)
+
+    def do_kill(self, force: bool):
+        pid, name = self.pending_kill
+        self.pending_kill = None
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        how = "강제 종료" if force else "종료 요청"
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            self.set_status(f"PID {pid} {name} 은 이미 없다", GRAY)
+        except PermissionError:
+            self.set_status(
+                f"PID {pid} {name} 종료 권한이 없다. 다른 사용자나 시스템의 것이다", RED
+            )
+        except OSError as exc:
+            self.set_status(f"PID {pid} {name} 종료 실패 ({exc})", RED)
+        else:
+            self.set_status(f"PID {pid} {name} 에 {how} 보냄", GREEN)
+            self.needs_refresh = True
 
     def render(self, cols: int, lines: int) -> str:
         cols = max(52, cols)
@@ -435,20 +502,49 @@ class Monitor:
             f"{dpad('이름', name_w)}{RESET}"
         )
 
-        used_lines = len(out) + 2  # 표 아래 도움말 줄 확보
+        used_lines = len(out) + 2  # 표 아래 상태 줄과 도움말 줄 확보
         limit = max(3, lines - used_lines)
+        self.visible_rows = limit
 
-        for pid, pct, rss, name in self.sorted_rows(limit):
+        rows = self.sorted_rows()
+        # 고른 줄이 목록 밖으로 나가지 않게 굴림 위치를 다듬는다
+        self.scroll = max(0, min(self.scroll, max(0, len(rows) - limit)))
+        window = rows[self.scroll : self.scroll + limit]
+
+        for pid, pct, rss, name in window:
+            chosen = pid == self.selected_pid
             pct_color = level_color(pct / 100.0) if pct >= 1 else GRAY
             rss_frac = rss / mem["total"] if mem["total"] else 0.0
             rss_color = level_color(rss_frac * 4)  # 한 프로세스가 25% 먹으면 빨강
-            out.append(
-                f" {pid:>7}  {pct_color}{pct:>7.1f}{RESET}  "
-                f"{rss_color}{human_bytes(rss):>8}{RESET}  "
-                f"{dpad(name, name_w)}"
+            mark = "›" if chosen else " "
+            body = (
+                f"{mark}{pid:>7}  {pct_color}{pct:>7.1f}{RESET}"
+                f"{SELECT_BG if chosen else ''}  "
+                f"{rss_color}{human_bytes(rss):>8}{RESET}"
+                f"{SELECT_BG if chosen else ''}  {dpad(name, name_w)}"
             )
+            out.append(f"{SELECT_BG}{BOLD}{body}{RESET}" if chosen else body)
 
-        out.append("")
+        if len(rows) > limit:
+            shown = f"{self.scroll + 1}–{min(self.scroll + limit, len(rows))}"
+            out[-1] = out[-1] + f"{GRAY} {shown}/{len(rows)}{RESET}"
+
+        # 알림 줄. 없으면 빈 줄로 남겨 아래 도움말 위치가 흔들리지 않게 한다
+        text, color, shown_at = self.status
+        if text and time.monotonic() - shown_at < 5.0:
+            out.append(f"{color} {dtrunc(text, cols - 2)}{RESET}")
+        else:
+            out.append("")
+
+        if self.pending_kill:
+            pid, name = self.pending_kill
+            question = f" {dtrunc(name, max(10, cols - 46))} (PID {pid}) 를 종료한다"
+            out.append(
+                f"{DANGER_BG}{BOLD}{dpad(question, max(1, cols - 34))}"
+                f"y 종료  f 강제  n 취소 {RESET}"
+            )
+            return out
+
         sort_label = "CPU" if self.sort_key == "cpu" else "메모리"
         # 방금 바꿨으면 잠깐 노랗게 띄워서 눈에 걸리게 한다
         just_changed = time.monotonic() - self.interval_changed_at < 1.5
@@ -465,18 +561,41 @@ class Monitor:
                 f"{GRAY} — 끄고 msc --update"
             )
         out.append(
-            f"{GRAY} c CPU순  m 메모리순  "
+            f"{GRAY} ↑↓ 고르기  k 종료시키기  c CPU순  m 메모리순  "
             f"+/- 갱신 {cycle_color}{self.interval:.1f}초{limit_note}{RESET}{GRAY}  "
-            f"q 종료   정렬 {BOLD}{sort_label}{RESET}{GRAY}{notice}{RESET}"
+            f"q 나가기   정렬 {BOLD}{sort_label}{RESET}{GRAY}{notice}{RESET}"
         )
         return out
 
     def handle_key(self, key: str) -> bool:
         """계속 실행하면 True, 종료하면 False."""
         # 빈 문자열은 표준 입력이 닫혔다는 뜻. 안 걸러내면 select 가 계속 깨어나 CPU 를 태운다
-        if key == "" or key in ("q", "Q", "\x03", "\x04"):
+        if key == "":
             return False
-        if key in ("c", "C"):
+
+        # 종료 확인 중에는 다른 키를 다 막는다. 실수로 딴 걸 눌러 진행되면 안 된다
+        if self.pending_kill:
+            if key == "y":
+                self.do_kill(force=False)
+            elif key == "f":
+                self.do_kill(force=True)
+            else:
+                pid, name = self.pending_kill
+                self.pending_kill = None
+                self.set_status(f"PID {pid} {name} 종료를 취소했다", GRAY)
+            return True
+
+        if key in ("q", "Q", "\x03", "\x04"):
+            return False
+        if key == "UP":
+            self.move_selection(-1)
+        elif key == "DOWN":
+            self.move_selection(1)
+        elif key in ("k", "K"):
+            self.request_kill()
+        elif key == "ESC":
+            self.selected_pid = None
+        elif key in ("c", "C"):
             self.sort_key = "cpu"
         elif key in ("m", "M"):
             self.sort_key = "mem"
@@ -487,6 +606,47 @@ class Monitor:
             self.interval = max(INTERVAL_MIN, round(self.interval - 0.5, 1))
             self.interval_changed_at = time.monotonic()
         return True
+
+
+ARROW_KEYS = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}
+STDIN_FD = 0
+_key_buffer = bytearray()
+
+
+def key_waiting(timeout: float) -> bool:
+    """누른 키가 남아 있는지 본다. 아직 안 꺼낸 게 있으면 기다리지 않는다."""
+    if _key_buffer:
+        return True
+    ready, _, _ = select.select([STDIN_FD], [], [], timeout)
+    return bool(ready)
+
+
+def read_key() -> str:
+    """키 하나를 꺼낸다. 방향키는 여러 바이트로 오므로 묶어서 이름으로 돌려준다.
+
+    sys.stdin 대신 파일 서술자에서 직접 읽는다. sys.stdin.read(1) 은 방향키
+    세 바이트를 한꺼번에 파이썬 안쪽에 담아두고 한 글자만 돌려주는데, 그러면
+    select 가 남은 바이트를 못 보고 '입력 없음'이라 답해 방향키가 씹힌다.
+    """
+    if not _key_buffer:
+        try:
+            data = os.read(STDIN_FD, 32)
+        except OSError:
+            return ""
+        if not data:
+            return ""  # 표준 입력이 닫혔다
+        _key_buffer.extend(data)
+
+    if _key_buffer[:2] == b"\x1b[" and len(_key_buffer) >= 3:
+        code = chr(_key_buffer[2])
+        del _key_buffer[:3]
+        return ARROW_KEYS.get(code, "")
+    if _key_buffer[:1] == b"\x1b":
+        del _key_buffer[:1]
+        return "ESC"
+    char = chr(_key_buffer[0])
+    del _key_buffer[:1]
+    return char
 
 
 def term_size():
@@ -534,18 +694,22 @@ def run_interactive(monitor: Monitor):
             # 키 검사를 먼저, 조건 없이 한다. 한 장 그리는 시간이 갱신 주기보다 길어지면
             # (부하가 높을 때 흔하다) 갱신 분기에만 걸려서 키가 영영 안 읽히기 때문이다
             remaining = max(0.0, deadline - time.monotonic())
-            ready, _, _ = select.select([sys.stdin], [], [], remaining)
-            if ready:
+            if key_waiting(remaining):
                 quit_now = False
-                while ready:  # 밀린 키는 한 번에 다 처리한다
-                    if not monitor.handle_key(sys.stdin.read(1)):
+                while key_waiting(0):  # 밀린 키는 한 번에 다 처리한다
+                    if not monitor.handle_key(read_key()):
                         quit_now = True
                         break
-                    ready, _, _ = select.select([sys.stdin], [], [], 0)
                 if quit_now:
                     break
                 # 주기를 바꿨으면 다음 갱신 시점도 다시 잡는다
                 deadline = min(deadline, time.monotonic() + monitor.interval)
+
+            if monitor.needs_refresh:
+                # 프로세스를 종료시킨 직후. 목록에서 바로 빠지게 즉시 다시 읽는다
+                monitor.needs_refresh = False
+                monitor.tick()
+                deadline = time.monotonic() + monitor.interval
 
             if time.monotonic() >= deadline:
                 monitor.tick()
