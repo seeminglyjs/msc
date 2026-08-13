@@ -11,12 +11,24 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import termios
+import threading
 import time
 import tty
 import unicodedata
+import urllib.error
+import urllib.request
+
+VERSION = "1.1.0"
+RAW_URL = "https://raw.githubusercontent.com/seeminglyjs/msc/main/msc.py"
+REPO_URL = "https://github.com/seeminglyjs/msc"
+
+INTERVAL_MIN = 0.5
+INTERVAL_MAX = 10.0
 
 # ── ANSI 제어 문자 ──────────────────────────────────────────────
 ESC = "\x1b"
@@ -284,6 +296,29 @@ class Monitor:
                     "total": MEM_TOTAL}
         self.swap = (0, 0, "여유", GREEN)
         self.load = (0.0, 0.0, 0.0)
+        self.interval_changed_at = 0.0  # 주기를 바꾼 직후 잠깐 강조하려고 기록
+        self.latest_version = ""  # 새 버전 확인 결과. 별도 흐름에서 채운다
+
+    def start_version_check(self):
+        """새 버전 확인을 뒷전으로 돌린다. 화면이 뜨는 걸 막지 않게 하려는 것."""
+        cached = read_version_cache()
+        if cached:
+            self.latest_version = cached
+            return
+
+        def worker():
+            found = fetch_latest_version(timeout=8)
+            if found:
+                self.latest_version = found
+                write_version_cache(found)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @property
+    def update_ready(self) -> bool:
+        return bool(self.latest_version) and parse_version(
+            self.latest_version
+        ) > parse_version(VERSION)
 
     def tick(self):
         now = time.monotonic()
@@ -332,11 +367,16 @@ class Monitor:
         out = []
 
         # 제목 줄
-        title = f" msc  {DIM}{dtrunc(CPU_BRAND, cols - 34)}{RESET}{HEADER_BG}"
-        clock = time.strftime("%H:%M:%S")
-        right = f"{clock}  {self.interval:.1f}초 주기 "
-        pad = max(1, cols - dwidth(f" msc  {dtrunc(CPU_BRAND, cols - 34)}") - dwidth(right))
-        out.append(f"{HEADER_BG}{BOLD}{title}{' ' * pad}{right}{RESET}")
+        # 폭 계산은 색 코드를 뺀 순수 글자로만 한다. 오른쪽 정보가 먼저고, 남는 자리에 기기 이름을 넣는다
+        right = f"{time.strftime('%H:%M:%S')}  갱신 {self.interval:.1f}초 "
+        name = f" msc {VERSION}  "
+        brand_w = cols - dwidth(name) - dwidth(right) - 2
+        brand = dtrunc(CPU_BRAND, brand_w) if brand_w >= 6 else ""
+        pad = max(1, cols - dwidth(name) - dwidth(brand) - dwidth(right))
+        out.append(
+            f"{HEADER_BG}{BOLD}{name}{RESET}{HEADER_BG}{brand}"
+            f"{' ' * pad}{BOLD}{right}{RESET}"
+        )
         out.append("")
 
         # CPU
@@ -410,9 +450,24 @@ class Monitor:
 
         out.append("")
         sort_label = "CPU" if self.sort_key == "cpu" else "메모리"
+        # 방금 바꿨으면 잠깐 노랗게 띄워서 눈에 걸리게 한다
+        just_changed = time.monotonic() - self.interval_changed_at < 1.5
+        cycle_color = f"{YELLOW}{BOLD}" if just_changed else BOLD
+        limit_note = ""
+        if self.interval >= INTERVAL_MAX:
+            limit_note = " (최대)"
+        elif self.interval <= INTERVAL_MIN:
+            limit_note = " (최소)"
+        notice = ""
+        if self.update_ready:
+            notice = (
+                f"{RESET}{GRAY}   {CYAN}{BOLD}새 버전 {self.latest_version}{RESET}"
+                f"{GRAY} — 끄고 msc --update"
+            )
         out.append(
-            f"{GRAY} c CPU순  m 메모리순  +/- 주기조절  q 종료"
-            f"   {DIM}현재 정렬: {sort_label}{RESET}"
+            f"{GRAY} c CPU순  m 메모리순  "
+            f"+/- 갱신 {cycle_color}{self.interval:.1f}초{limit_note}{RESET}{GRAY}  "
+            f"q 종료   정렬 {BOLD}{sort_label}{RESET}{GRAY}{notice}{RESET}"
         )
         return out
 
@@ -426,9 +481,11 @@ class Monitor:
         elif key in ("m", "M"):
             self.sort_key = "mem"
         elif key in ("+", "="):
-            self.interval = min(10.0, round(self.interval + 0.5, 1))
+            self.interval = min(INTERVAL_MAX, round(self.interval + 0.5, 1))
+            self.interval_changed_at = time.monotonic()
         elif key in ("-", "_"):
-            self.interval = max(0.5, round(self.interval - 0.5, 1))
+            self.interval = max(INTERVAL_MIN, round(self.interval - 0.5, 1))
+            self.interval_changed_at = time.monotonic()
         return True
 
 
@@ -513,6 +570,124 @@ def run_once(monitor: Monitor):
         print(strip.sub("", line).rstrip())
 
 
+CACHE_FILE = os.path.expanduser("~/.cache/msc/version")
+CACHE_MAX_AGE = 86400  # 하루에 한 번만 물어본다
+
+
+def fetch_latest_version(timeout: int = 20) -> str:
+    """깃허브에 올라간 파일에서 버전 문자열만 뽑는다. 실패하면 빈 문자열."""
+    try:
+        with urllib.request.urlopen(RAW_URL, timeout=timeout) as resp:
+            head = resp.read(4096).decode("utf-8", "replace")
+    except Exception:
+        return ""
+    found = re.search(r'^VERSION = "([^"]+)"', head, re.M)
+    return found.group(1) if found else ""
+
+
+def read_version_cache() -> str:
+    """하루 안에 확인한 결과가 있으면 그걸 쓴다. 없으면 빈 문자열."""
+    try:
+        if time.time() - os.path.getmtime(CACHE_FILE) > CACHE_MAX_AGE:
+            return ""
+        with open(CACHE_FILE, encoding="utf-8") as fp:
+            return fp.read().strip()
+    except OSError:
+        return ""
+
+
+def write_version_cache(value: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+        with open(CACHE_FILE, "w", encoding="utf-8") as fp:
+            fp.write(value)
+    except OSError:
+        pass  # 저장 실패는 무시한다. 다음에 다시 물어보면 그만
+
+
+def parse_version(raw: str) -> tuple:
+    """'1.2.3' 을 비교 가능한 숫자 묶음으로. 못 읽으면 (0,) 을 준다."""
+    try:
+        return tuple(int(part) for part in raw.split("."))
+    except ValueError:
+        return (0,)
+
+
+def self_update(check_only: bool = False) -> int:
+    """깃허브의 최신 파일을 받아 자기 자신을 덮어쓴다."""
+    target = os.path.realpath(os.path.abspath(__file__))
+    print(f"설치 위치  {target}")
+    print(f"현재 버전  {VERSION}")
+    print(f"확인 주소  {RAW_URL}")
+
+    try:
+        with urllib.request.urlopen(RAW_URL, timeout=20) as resp:
+            payload = resp.read()
+    except urllib.error.HTTPError as exc:
+        print(f"\n실패: 서버가 {exc.code} 로 거절했다. 레포가 비공개거나 주소가 바뀌었다.")
+        return 1
+    except Exception as exc:
+        print(f"\n실패: 내려받지 못했다 ({exc}). 인터넷 연결을 확인해라.")
+        return 1
+
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        print("\n실패: 받은 파일이 깨져 있다.")
+        return 1
+
+    found = re.search(r'^VERSION = "([^"]+)"', text, re.M)
+    latest = found.group(1) if found else ""
+    print(f"최신 버전  {latest or '표시 없음'}")
+
+    with open(target, "rb") as fp:
+        current = fp.read()
+
+    if current == payload:
+        print("\n이미 최신이다. 받을 것 없음.")
+        return 0
+    if not latest:
+        print("\n받은 파일에 버전 표시가 없다. 안전하게 덮어쓰지 않는다.")
+        print(f"직접 확인해라: {REPO_URL}")
+        return 1
+    if parse_version(latest) < parse_version(VERSION):
+        print(f"\n서버 쪽이 더 낮다 ({latest} < {VERSION}). 덮어쓰지 않는다.")
+        return 1
+    if check_only:
+        print(f"\n새 버전 {latest} 이 있다. 받으려면: msc --update")
+        return 0
+
+    # 문법이 깨진 파일로 덮어쓰면 프로그램이 아예 안 열린다. 미리 검사한다
+    try:
+        compile(text, target, "exec")
+    except SyntaxError as exc:
+        print(f"\n실패: 받은 파일에 문법 오류가 있다 ({exc}). 덮어쓰지 않는다.")
+        return 1
+
+    folder = os.path.dirname(target)
+    try:
+        # 같은 폴더에 임시로 쓴 뒤 한 번에 바꿔치기한다. 도중에 끊겨도 원본이 안 깨진다
+        handle, temp = tempfile.mkstemp(dir=folder, prefix=".msc-update-")
+        with os.fdopen(handle, "wb") as fp:
+            fp.write(payload)
+        os.chmod(temp, os.stat(target).st_mode | stat.S_IRUSR | stat.S_IWUSR)
+        backup = target + ".bak"
+        with open(backup, "wb") as fp:
+            fp.write(current)
+        os.replace(temp, target)
+    except PermissionError:
+        print(f"\n실패: {target} 에 쓸 권한이 없다. 이렇게 다시 해라:")
+        print(f"  sudo python3 {target} --update")
+        return 1
+    except OSError as exc:
+        print(f"\n실패: 파일을 바꾸지 못했다 ({exc}).")
+        return 1
+
+    print(f"\n{VERSION} → {latest} 로 바꿨다.")
+    print(f"이전 버전은 {backup} 에 남겨뒀다. 문제 없으면 지워도 된다.")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="msc",
@@ -528,13 +703,31 @@ def main():
         default="cpu",
         help="정렬 기준. 기본 cpu",
     )
+    parser.add_argument(
+        "-u", "--update", action="store_true", help="깃허브에서 최신 버전으로 갱신"
+    )
+    parser.add_argument(
+        "--check-update", action="store_true", help="갱신할 게 있는지 확인만 한다"
+    )
+    parser.add_argument(
+        "-v", "--version", action="version", version=f"msc {VERSION}  {REPO_URL}"
+    )
+    parser.add_argument(
+        "--no-check", action="store_true", help="실행할 때 새 버전 확인을 건너뛴다"
+    )
     args = parser.parse_args()
+
+    if args.update or args.check_update:
+        return self_update(check_only=args.check_update)
 
     if sys.platform != "darwin":
         print("macOS 전용이다.", file=sys.stderr)
         return 1
 
-    monitor = Monitor(max(0.5, args.interval), args.sort)
+    interval = min(INTERVAL_MAX, max(INTERVAL_MIN, args.interval))
+    monitor = Monitor(interval, args.sort)
+    if not args.no_check:
+        monitor.start_version_check()
     if sys.stdout.isatty() and sys.stdin.isatty():
         run_interactive(monitor)
     else:
