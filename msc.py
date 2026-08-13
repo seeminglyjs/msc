@@ -574,10 +574,23 @@ CACHE_FILE = os.path.expanduser("~/.cache/msc/version")
 CACHE_MAX_AGE = 86400  # 하루에 한 번만 물어본다
 
 
+def open_raw(timeout: int):
+    """깃허브 raw 서버는 최대 5분쯤 예전 내용을 물고 있다. 캐시 무시를 요청한다."""
+    request = urllib.request.Request(
+        RAW_URL,
+        headers={
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "User-Agent": f"msc/{VERSION}",
+        },
+    )
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
 def fetch_latest_version(timeout: int = 20) -> str:
     """깃허브에 올라간 파일에서 버전 문자열만 뽑는다. 실패하면 빈 문자열."""
     try:
-        with urllib.request.urlopen(RAW_URL, timeout=timeout) as resp:
+        with open_raw(timeout) as resp:
             head = resp.read(4096).decode("utf-8", "replace")
     except Exception:
         return ""
@@ -621,7 +634,7 @@ def self_update(check_only: bool = False) -> int:
     print(f"확인 주소  {RAW_URL}")
 
     try:
-        with urllib.request.urlopen(RAW_URL, timeout=20) as resp:
+        with open_raw(20) as resp:
             payload = resp.read()
     except urllib.error.HTTPError as exc:
         print(f"\n실패: 서버가 {exc.code} 로 거절했다. 레포가 비공개거나 주소가 바뀌었다.")
