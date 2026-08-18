@@ -23,7 +23,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 RAW_URL = "https://raw.githubusercontent.com/seeminglyjs/msc/main/msc.py"
 REPO_URL = "https://github.com/seeminglyjs/msc"
 
@@ -50,8 +50,14 @@ BLUE = f"{ESC}[38;5;75m"
 CYAN = f"{ESC}[38;5;80m"
 GRAY = f"{ESC}[38;5;244m"
 HEADER_BG = f"{ESC}[48;5;238m{ESC}[38;5;255m"
+GRAY_ON_HEADER = f"{ESC}[22m{ESC}[38;5;250m"
 SELECT_BG = f"{ESC}[48;5;24m"
 DANGER_BG = f"{ESC}[48;5;88m{ESC}[38;5;255m"
+# 맨 아래 조작 줄. 누르는 키는 자판처럼 밝게 도드라지고, 설명글은 차분하게 깔린다
+FOOTER_BG = f"{ESC}[48;5;236m{ESC}[38;5;250m"
+FOOTER_TEXT = f"{ESC}[22m{ESC}[38;5;250m"
+FOOTER_ON = f"{ESC}[1m{ESC}[38;5;80m"
+KEY_BG = f"{ESC}[48;5;252m{ESC}[38;5;232m"
 
 # 종료를 막을 프로세스. 죽이면 기기가 멈추거나 강제 재시동된다
 PROTECTED_NAMES = {"kernel_task", "launchd", "WindowServer", "loginwindow"}
@@ -435,14 +441,24 @@ class Monitor:
 
         # 제목 줄
         # 폭 계산은 색 코드를 뺀 순수 글자로만 한다. 오른쪽 정보가 먼저고, 남는 자리에 기기 이름을 넣는다
-        right = f"{time.strftime('%H:%M:%S')}  갱신 {self.interval:.1f}초 "
+        rate_note = ""
+        if self.interval >= INTERVAL_MAX:
+            rate_note = " (최대)"
+        elif self.interval <= INTERVAL_MIN:
+            rate_note = " (최소)"
+        rate = f"{self.interval:.1f}초{rate_note}"
+        # 방금 +/- 로 바꿨으면 잠깐 노랗게 띄워서 눈에 걸리게 한다
+        just_changed = time.monotonic() - self.interval_changed_at < 1.5
+        rate_color = f"{YELLOW}{BOLD}" if just_changed else BOLD
+        right = f"{time.strftime('%H:%M:%S')}  갱신 {rate} "
         name = f" msc {VERSION}  "
         brand_w = cols - dwidth(name) - dwidth(right) - 2
         brand = dtrunc(CPU_BRAND, brand_w) if brand_w >= 6 else ""
         pad = max(1, cols - dwidth(name) - dwidth(brand) - dwidth(right))
         out.append(
             f"{HEADER_BG}{BOLD}{name}{RESET}{HEADER_BG}{brand}"
-            f"{' ' * pad}{BOLD}{right}{RESET}"
+            f"{' ' * pad}{BOLD}{time.strftime('%H:%M:%S')}{RESET}{HEADER_BG}  "
+            f"{GRAY_ON_HEADER}갱신 {rate_color}{rate} {RESET}"
         )
         out.append("")
 
@@ -542,38 +558,57 @@ class Monitor:
         text, color, shown_at = self.status
         if text and time.monotonic() - shown_at < 5.0:
             out.append(f"{color} {dtrunc(text, cols - 2)}{RESET}")
+        elif self.update_ready:
+            # 알릴 말이 없을 때만. 조작 줄에 끼워 넣으면 '누를 것'과 섞여 헷갈린다
+            note = f"새 버전 {self.latest_version} 이 있다 — 끄고 msc --update"
+            out.append(f"{CYAN}{BOLD} {dtrunc(note, cols - 2)}{RESET}")
         else:
             out.append("")
 
         if self.pending_kill:
             pid, name = self.pending_kill
-            question = f" {dtrunc(name, max(10, cols - 46))} (PID {pid}) 를 종료한다"
+            keys, keys_w = "", 0
+            for key, label in (("y", "종료"), ("f", "강제"), ("n", "취소")):
+                keys += f"{KEY_BG}{BOLD} {key} {RESET}{DANGER_BG}{BOLD} {label}  "
+                keys_w += dwidth(key) + dwidth(label) + 5
+            question = f" {dtrunc(name, max(10, cols - keys_w - 22))} (PID {pid}) 를 종료한다"
             out.append(
-                f"{DANGER_BG}{BOLD}{dpad(question, max(1, cols - 34))}"
-                f"y 종료  f 강제  n 취소 {RESET}"
+                f"{DANGER_BG}{BOLD}{dpad(question, max(1, cols - keys_w))}{keys}{RESET}"
             )
             return out
 
-        sort_label = "CPU" if self.sort_key == "cpu" else "메모리"
-        # 방금 바꿨으면 잠깐 노랗게 띄워서 눈에 걸리게 한다
-        just_changed = time.monotonic() - self.interval_changed_at < 1.5
-        cycle_color = f"{YELLOW}{BOLD}" if just_changed else BOLD
-        limit_note = ""
-        if self.interval >= INTERVAL_MAX:
-            limit_note = " (최대)"
-        elif self.interval <= INTERVAL_MIN:
-            limit_note = " (최소)"
-        notice = ""
-        if self.update_ready:
-            notice = (
-                f"{RESET}{GRAY}   {CYAN}{BOLD}새 버전 {self.latest_version}{RESET}"
-                f"{GRAY} — 끄고 msc --update"
-            )
-        out.append(
-            f"{GRAY} ↑↓ 고르기  k 종료시키기  c CPU순  m 메모리순  "
-            f"+/- 갱신 {cycle_color}{self.interval:.1f}초{limit_note}{RESET}{GRAY}  "
-            f"q 나가기   정렬 {BOLD}{sort_label}{RESET}{GRAY}{notice}{RESET}"
-        )
+        # 조작 줄. 누르는 키는 자판 모양으로, 설명글은 그 옆에 차분하게 둔다.
+        # 갱신 주기·정렬 같은 '지금 상태'는 제목 줄과 표 머리에 이미 있으니
+        # 여기서는 빼서, 이 줄은 오로지 '누를 것'만 남게 한다
+        keys = [
+            ("↑↓", "고르기", False),
+            ("k", "종료시키기", False),
+            ("c", "CPU순", self.sort_key == "cpu"),
+            ("m", "메모리순", self.sort_key == "mem"),
+            ("+/-", "갱신", False),
+            ("q", "나가기", False),
+        ]
+        # 설명글까지 다 넣으면 좁은 창에서 뒤쪽 키(q 나가기)가 통째로 잘린다.
+        # 그럴 땐 설명글만 접고 키는 하나도 빠뜨리지 않는다
+        full_w = 1 + sum(dwidth(k) + dwidth(label) + 5 for k, label, _ in keys)
+        with_labels = full_w <= cols
+
+        bar = [FOOTER_BG, " "]
+        used = 1
+        for key, label, active in keys:
+            bar.append(f"{KEY_BG}{BOLD} {key} {RESET}{FOOTER_BG}")
+            used += dwidth(key) + 2
+            if with_labels:
+                bar.append(f" {FOOTER_ON if active else FOOTER_TEXT}{label}{FOOTER_TEXT}")
+                used += 1 + dwidth(label)
+            elif active:  # 설명글이 빠져도 지금 정렬 기준은 표시해 준다
+                bar.append(f"{FOOTER_ON}·{FOOTER_TEXT}")
+                used += 1
+            bar.append("  ")
+            used += 2
+        bar.append(" " * max(0, cols - used))
+        bar.append(RESET)
+        out.append("".join(bar))
         return out
 
     def handle_key(self, key: str) -> bool:
