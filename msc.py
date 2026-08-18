@@ -23,7 +23,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 RAW_URL = "https://raw.githubusercontent.com/seeminglyjs/msc/main/msc.py"
 REPO_URL = "https://github.com/seeminglyjs/msc"
 
@@ -511,7 +511,17 @@ class Monitor:
         self.scroll = max(0, min(self.scroll, max(0, len(rows) - limit)))
         window = rows[self.scroll : self.scroll + limit]
 
-        for pid, pct, rss, name in window:
+        # 몇 번째를 보고 있는지 알리는 꼬리표. 마지막 줄에 그냥 붙이면 줄이 창 폭을
+        # 넘어 다음 줄로 접히고, 그만큼 화면이 밀려 올라간다. 그래서 그 줄만
+        # 이름 칸을 미리 좁혀 자리를 만들어 둔다
+        count_note = ""
+        if len(rows) > limit:
+            shown = f"{self.scroll + 1}–{min(self.scroll + limit, len(rows))}"
+            count_note = f" {shown}/{len(rows)}"
+
+        for idx, (pid, pct, rss, name) in enumerate(window):
+            last_row = idx == len(window) - 1
+            col_w = max(6, name_w - dwidth(count_note)) if last_row else name_w
             chosen = pid == self.selected_pid
             pct_color = level_color(pct / 100.0) if pct >= 1 else GRAY
             rss_frac = rss / mem["total"] if mem["total"] else 0.0
@@ -521,13 +531,12 @@ class Monitor:
                 f"{mark}{pid:>7}  {pct_color}{pct:>7.1f}{RESET}"
                 f"{SELECT_BG if chosen else ''}  "
                 f"{rss_color}{human_bytes(rss):>8}{RESET}"
-                f"{SELECT_BG if chosen else ''}  {dpad(name, name_w)}"
+                f"{SELECT_BG if chosen else ''}  {dpad(name, col_w)}"
             )
-            out.append(f"{SELECT_BG}{BOLD}{body}{RESET}" if chosen else body)
-
-        if len(rows) > limit:
-            shown = f"{self.scroll + 1}–{min(self.scroll + limit, len(rows))}"
-            out[-1] = out[-1] + f"{GRAY} {shown}/{len(rows)}{RESET}"
+            line = f"{SELECT_BG}{BOLD}{body}{RESET}" if chosen else body
+            if last_row and count_note:
+                line += f"{GRAY}{count_note}{RESET}"
+            out.append(line)
 
         # 알림 줄. 없으면 빈 줄로 남겨 아래 도움말 위치가 흔들리지 않게 한다
         text, color, shown_at = self.status
@@ -660,12 +669,45 @@ def term_size():
     return os.terminal_size((100, 30))
 
 
-def draw(lines_out):
-    """깜빡임 없이 화면 갱신 — 지우고 그리지 않고 덮어쓴다."""
-    frame = [CURSOR_HOME]
-    for line in lines_out:
-        frame.append(line + CLEAR_LINE + "\n")
-    frame.append(CLEAR_BELOW)
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+def clip(s: str, width: int) -> str:
+    """색 코드는 폭으로 세지 않고 남긴 채, 표시 폭 기준으로 자른다.
+
+    한 줄이라도 창 폭을 넘으면 터미널이 다음 줄로 접어 화면을 밀어 올린다.
+    색 코드를 남기는 이유는 끝에 붙은 RESET 이 잘려나가면 그 뒤 화면 전체가
+    같은 색으로 물들기 때문이다.
+    """
+    out, used, i = [], 0, 0
+    while i < len(s):
+        m = ANSI_RE.match(s, i)
+        if m:
+            out.append(m.group())
+            i = m.end()
+            continue
+        ch = s[i]
+        i += 1
+        w = 0 if unicodedata.combining(ch) else (
+            2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        )
+        if used + w > width:
+            continue
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def draw(lines_out, cols: int, rows: int):
+    """깜빡임 없이 화면 갱신 — 지우고 그리지 않고 덮어쓴다.
+
+    마지막 줄 뒤에는 줄바꿈을 찍지 않는다. 화면 맨 아래 칸에서 줄바꿈을 보내면
+    터미널이 화면을 한 줄 밀어 올리고, 밀려난 제목줄이 스크롤 기록에 쌓인다.
+    그래서 위로 굴려 보면 옛 화면 조각이 잔뜩 남아 있었다.
+    줄 수도 화면 높이로 자른다 — 창이 아주 낮으면 render 가 더 만들 수 있다.
+    """
+    lines_out = [clip(line, cols) for line in lines_out[: max(1, rows)]]
+    frame = [CURSOR_HOME, (CLEAR_LINE + "\n").join(lines_out), CLEAR_LINE, CLEAR_BELOW]
     sys.stdout.write("".join(frame))
     sys.stdout.flush()
 
@@ -687,7 +729,7 @@ def run_interactive(monitor: Monitor):
         tty.setcbreak(fd)
         monitor.tick()  # 차분 계산의 기준점
         size = os.get_terminal_size()
-        draw(monitor.render(size.columns, size.lines))
+        draw(monitor.render(size.columns, size.lines), size.columns, size.lines)
 
         deadline = time.monotonic() + monitor.interval
         while True:
@@ -716,7 +758,7 @@ def run_interactive(monitor: Monitor):
                 deadline = time.monotonic() + monitor.interval
 
             size = term_size()
-            draw(monitor.render(size.columns, size.lines))
+            draw(monitor.render(size.columns, size.lines), size.columns, size.lines)
     except KeyboardInterrupt:
         pass
     finally:
