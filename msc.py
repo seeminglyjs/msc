@@ -23,7 +23,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 RAW_URL = "https://raw.githubusercontent.com/seeminglyjs/msc/main/msc.py"
 REPO_URL = "https://github.com/seeminglyjs/msc"
 
@@ -180,6 +180,50 @@ def sample_processes() -> dict:
     return procs
 
 
+
+def sample_ports() -> dict:
+    """{PID: [포트, ...]} — 그 프로세스가 연결을 기다리며 잡고 있는 TCP 포트.
+
+    관리자 권한 없이 돌리면 내 계정이 띄운 것만 보인다. 다른 사용자나 시스템이
+    잡은 포트는 lsof 가 아예 알려주지 않는다.
+    """
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", "-w", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+    except Exception:
+        return {}
+
+    found = {}
+    pid = None
+    for line in out.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p":
+            try:
+                pid = int(value)
+            except ValueError:
+                pid = None
+        elif tag == "n" and pid is not None:
+            # `*:3000`, `127.0.0.1:5432`, `[::1]:5432` 모두 마지막 토막이 포트다
+            port = value.rsplit(":", 1)[-1]
+            if port.isdigit():
+                found.setdefault(pid, set()).add(int(port))
+    return {pid: sorted(ports) for pid, ports in found.items()}
+
+
+def format_ports(ports: list) -> str:
+    """가장 작은 포트 하나만 적고, 더 잡고 있으면 `+N` 으로 줄인다."""
+    if not ports:
+        return ""
+    text = f":{ports[0]}"
+    if len(ports) > 1:
+        text += f"+{len(ports) - 1}"
+    return text
+
+
 VM_STAT_RE = re.compile(r'^"?([A-Za-z][^":]*)"?:\s+(\d+)')
 
 
@@ -313,6 +357,8 @@ class Monitor:
         self.selected_pid = None  # 줄 번호가 아니라 PID 로 기억한다. 순위가 바뀌어도 따라가게
         self.scroll = 0
         self.visible_rows = 1
+        self.ports = {}  # {PID: [포트, ...]}. lsof 결과를 담아둔다
+        self.port_thread = None
         self.pending_kill = None  # 종료 확인을 기다리는 (PID, 이름)
         self.status = ("", "", 0.0)  # (문구, 색, 띄운 시각)
         self.needs_refresh = False
@@ -338,9 +384,21 @@ class Monitor:
             self.latest_version
         ) > parse_version(VERSION)
 
+    def refresh_ports(self):
+        """lsof 는 가끔 느려서 뒷전으로 돌린다. 결과는 다음 갱신부터 보인다."""
+        if self.port_thread and self.port_thread.is_alive():
+            return
+
+        def worker():
+            self.ports = sample_ports()
+
+        self.port_thread = threading.Thread(target=worker, daemon=True)
+        self.port_thread.start()
+
     def tick(self):
         now = time.monotonic()
         procs = sample_processes()
+        self.refresh_ports()
         self.mem = read_memory()
         self.swap = read_swap_and_pressure()
         try:
@@ -505,7 +563,9 @@ class Monitor:
         out.append("")
 
         # 프로세스 표
-        name_w = max(14, cols - 34)
+        # 포트 칸은 자리가 있을 때만 낸다. 좁은 창에서는 이름이 먼저다
+        port_w = 9 if cols >= 76 else 0
+        name_w = max(14, cols - 34 - (port_w + 2 if port_w else 0))
         # 색 코드는 폭 계산 뒤에 감싼다. 안 그러면 이스케이프 문자까지 폭으로 세서 표가 어긋난다
         cpu_hdr = rpad("CPU%", 7)
         mem_hdr = rpad("메모리", 8)
@@ -513,9 +573,10 @@ class Monitor:
             cpu_hdr = f"{BOLD}{cpu_hdr}{RESET}{HEADER_BG}"
         else:
             mem_hdr = f"{BOLD}{mem_hdr}{RESET}{HEADER_BG}"
+        port_hdr = f"{dpad('포트', port_w)}  " if port_w else ""
         out.append(
             f"{HEADER_BG} {rpad('PID', 7)}  {cpu_hdr}  {mem_hdr}  "
-            f"{dpad('이름', name_w)}{RESET}"
+            f"{port_hdr}{dpad('이름', name_w)}{RESET}"
         )
 
         used_lines = len(out) + 2  # 표 아래 상태 줄과 도움말 줄 확보
@@ -543,11 +604,19 @@ class Monitor:
             rss_frac = rss / mem["total"] if mem["total"] else 0.0
             rss_color = level_color(rss_frac * 4)  # 한 프로세스가 25% 먹으면 빨강
             mark = "›" if chosen else " "
+            port_cell = ""
+            if port_w:
+                port_text = format_ports(self.ports.get(pid, []))
+                port_color = CYAN if port_text else DIM
+                port_cell = (
+                    f"{port_color}{dpad(port_text, port_w)}{RESET}"
+                    f"{SELECT_BG if chosen else ''}  "
+                )
             body = (
                 f"{mark}{pid:>7}  {pct_color}{pct:>7.1f}{RESET}"
                 f"{SELECT_BG if chosen else ''}  "
                 f"{rss_color}{human_bytes(rss):>8}{RESET}"
-                f"{SELECT_BG if chosen else ''}  {dpad(name, col_w)}"
+                f"{SELECT_BG if chosen else ''}  {port_cell}{dpad(name, col_w)}"
             )
             line = f"{SELECT_BG}{BOLD}{body}{RESET}" if chosen else body
             if last_row and count_note:
